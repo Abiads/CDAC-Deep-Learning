@@ -97,3 +97,6 @@ Gradient Checking
 
 Session 10
 Batch Normalization and Data Normalization
+Input & Feature Normalization vs. Activation Normalization
+ Batch Normalization — Training & Inference Mechanics
+ LayerNorm, GroupNorm, InstanceNorm
