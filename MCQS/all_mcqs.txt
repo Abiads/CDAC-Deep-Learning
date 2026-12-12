@@ -1268,7 +1268,7 @@ GIVEN / UPDATED: 2026-12-03 16:57:22 +0530
 ## Questions
 
 ### Q1. Purpose of Inverted Dropout Scaling
-In inverted dropout with drop probability $p$ (keep probability $1 - p$), why are surviving hidden activations divided by $(1 - p)$ during training?
+In inverted dropout with drop probability $p$ (keep probability 1 - p), why are surviving hidden activations divided by (1 - p) during training?
 
 - **A)** To force gradients to decay exponentially across deep layers
 - **B)** To keep expected activation magnitudes consistent between training and deterministic test-time inference without rescaling weights at test time
