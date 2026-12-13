@@ -37,3 +37,21 @@
 - **Tokenization:** Splits text or time steps into discrete units
 - **Embeddings:** Maps discrete tokens or symbols into dense vector representations
 - **Sequence Mapping:** Supports patterns such as many-to-one and one-to-many sequence structures
+
+## 3. Introduction to RNNs
+
+- **Recurrent Update:** Uses shared weights across time steps to update a recurrent hidden state:
+  $$h_t = f(h_{t-1}, x_t)$$
+- **Long-Sequence Challenge:** Long sequences risk vanishing or exploding gradients as signals propagate across many time steps
+
+
+## 4. Transformer Paradigms — BERT vs. GPT
+
+- **BERT (Encoder-Only):**
+  - Reads left and right context together
+  - Trained with masked language modeling
+  - Well suited for tasks such as classification and extraction
+- **GPT (Decoder-Only):**
+  - Predicts the next token autoregressively
+  - Uses causal masking over past tokens
+  - Well suited for generation and dialogue
