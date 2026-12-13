@@ -4,3 +4,19 @@ matplotlib>=3.8.0
 seaborn>=0.13.0
 torch>=2.3.0
 scikit-learn>=1.5.0
+# venv setup scripts (PowerShell / Windows)
+# python -m venv .venv
+# .\.venv\Scripts\Activate.ps1
+# python -m pip install --upgrade pip
+# pip install -r requirements.txt
+# python solutions.py
+# deactivate
+#
+# uv alternative (fast):
+# uv venv .venv
+# .\.venv\Scripts\Activate.ps1
+# uv pip install -r requirements.txt
+#
+# CMD / Linux/macOS activation:
+# CMD:        .venv\Scripts\activate.bat
+# Linux/Mac:  source .venv/bin/activate
