@@ -23,7 +23,7 @@ from torchvision.models.detection import(
 # fasterrcnn_resnet50_fpn_v2 : Faster R-CNN model with ResNet50 and FPN architecture
 
 # step 1 : local checkpoint
-CKPT_PATH = Path("detector_weights.pth") # pth : PyTorch model checkpoint file containing the trained weights
+CKPT_PATH = Path(__file__).resolve().parent / "detector_weights.pth" # pth : PyTorch model checkpoint file containing the trained weights
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu") # Use GPU if available, otherwise use CPU
 print(f"Using device: {device}")
 
@@ -87,6 +87,7 @@ def detect_image(image_path:str,
     return hits
 
 if __name__ == "__main__":
-    # detection = detect_image("simple.jpg")
-    detection = detect_image("image.png")
+    base_dir = Path(__file__).resolve().parent
+    # detection = detect_image(str(base_dir / "simple.jpg"), out_path=str(base_dir / "detected.png"))
+    detection = detect_image(str(base_dir / "image.png"), out_path=str(base_dir / "detected.png"))
     print(detection)

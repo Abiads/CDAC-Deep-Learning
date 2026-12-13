@@ -1,8 +1,10 @@
 import copy
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
+
 import torch
 import torch.nn as nn
 from torch.utils.data import TensorDataset, DataLoader
@@ -11,38 +13,100 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import accuracy_score, confusion_matrix, roc_auc_score
 
 SEED = 42
-np.random.seed(SEED)
-torch.manual_seed(SEED)
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+FEATURE_COLS = [
+    "cell_v_max",
+    "temp_delta_c",
+    "ir_mohm",
+    "c_rate_chg",
+    "soc_pct",
+    "cool_flow_lpm",
+]
 
-df = pd.read_csv("battery_pack_events.csv")
-X = df.drop(columns=["thermal_alert"]).to_numpy(dtype=np.float32)
-y = df["thermal_alert"].to_numpy(dtype=np.float32)
 
-X_tr_raw, X_va_raw, y_train, y_val = train_test_split(
-    X, y, test_size=0.25, stratify=y, random_state=SEED
-)
-scaler = StandardScaler()
-X_train = scaler.fit_transform(X_tr_raw).astype(np.float32)
-X_val = scaler.transform(X_va_raw).astype(np.float32)
+def set_seed(seed: int = SEED) -> torch.device:
+    """Set NumPy/PyTorch seeds and return execution device."""
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print("Device:", device)
+    return device
 
-def augment_pack_fold(X_arr, y_arr, replicas=4, sigma=0.11, seed=SEED):
+
+def load_and_split_data(
+    csv_path: str | Path = Path(__file__).resolve().parent / "battery_pack_events.csv",
+    test_size: float = 0.25,
+    seed: int = SEED,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, StandardScaler]:
+    """
+    Load telemetry CSV, perform stratified 75/25 split, and fit StandardScaler
+    strictly on X_train_raw before transforming both splits to float32.
+    """
+    df = pd.read_csv(csv_path)
+    X = df[FEATURE_COLS].to_numpy(dtype=np.float32)
+    y = df["thermal_alert"].to_numpy(dtype=np.float32)
+
+    X_train_raw, X_val_raw, y_train, y_val = train_test_split(
+        X, y, test_size=test_size, stratify=y, random_state=seed
+    )
+
+    scaler = StandardScaler()
+    X_train = scaler.fit_transform(X_train_raw).astype(np.float32)
+    X_val = scaler.transform(X_val_raw).astype(np.float32)
+    return X_train, X_val, y_train, y_val, scaler
+
+
+def augment_train_data(
+    X_arr: np.ndarray,
+    y_arr: np.ndarray,
+    copies: int = 4,
+    noise_std: float = 0.11,
+    seed: int = SEED,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return (X_aug, y_aug) with original rows plus `copies` Gaussian-jittered copies."""
     rng = np.random.default_rng(seed)
-    xs, ys = [X_arr], [y_arr]
-    for _ in range(replicas):
-        xs.append(X_arr + rng.normal(0.0, sigma, size=X_arr.shape).astype(np.float32))
-        ys.append(y_arr)
-    return np.vstack(xs), np.concatenate(ys)
+    X_list = [X_arr]
+    y_list = [y_arr]
+    for _ in range(copies):
+        noise = rng.normal(loc=0.0, scale=noise_std, size=X_arr.shape).astype(np.float32)
+        X_list.append(X_arr + noise)
+        y_list.append(y_arr)
+    return np.vstack(X_list), np.concatenate(y_list)
 
-X_tr, y_tr = augment_pack_fold(X_train, y_train)
-tr_loader = DataLoader(TensorDataset(torch.from_numpy(X_tr), torch.from_numpy(y_tr).unsqueeze(1)), batch_size=14, shuffle=True)
-va_loader = DataLoader(TensorDataset(torch.from_numpy(X_val), torch.from_numpy(y_val).unsqueeze(1)), batch_size=len(X_val), shuffle=False)
+
+def build_dataloaders(
+    X_train_aug: np.ndarray,
+    y_train_aug: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    batch_size: int = 14,
+) -> tuple[DataLoader, DataLoader]:
+    """Wrap augmented training split and untouched validation split in DataLoaders."""
+    train_loader = DataLoader(
+        TensorDataset(
+            torch.from_numpy(X_train_aug.astype(np.float32)),
+            torch.from_numpy(y_train_aug.astype(np.float32)).unsqueeze(1),
+        ),
+        batch_size=batch_size,
+        shuffle=True,
+    )
+    val_loader = DataLoader(
+        TensorDataset(
+            torch.from_numpy(X_val.astype(np.float32)),
+            torch.from_numpy(y_val.astype(np.float32)).unsqueeze(1),
+        ),
+        batch_size=len(X_val),
+        shuffle=False,
+    )
+    return train_loader, val_loader
+
 
 class BatteryRiskNet(nn.Module):
-    def __init__(self, d_in=6):
+    """Binary classifier (6 -> 32 -> 16 -> 1) returning raw logits."""
+
+    def __init__(self, in_features: int = 6):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(d_in, 32),
+            nn.Linear(in_features, 32),
             nn.Tanh(),
             nn.Dropout(0.30),
             nn.Linear(32, 16),
@@ -51,81 +115,161 @@ class BatteryRiskNet(nn.Module):
             nn.Linear(16, 1),
         )
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
 
-model = BatteryRiskNet(X.shape[1]).to(device)
-loss_fn = nn.BCEWithLogitsLoss()
-opt = torch.optim.Adam(model.parameters(), lr=2.5e-3, weight_decay=1.5e-2)
 
-max_epochs, patience, min_delta = 350, 28, 1e-4
-best_val, best_sd, wait = float("inf"), None, 0
-hist = {"tr": [], "va": [], "frob": []}
+def compute_weight_frobenius_norm(model: nn.Module) -> float:
+    """Sum Frobenius norms of all weight tensors in model.named_parameters()."""
+    return sum(
+        torch.norm(param, p="fro").item()
+        for name, param in model.named_parameters()
+        if "weight" in name
+    )
 
-for ep in range(1, max_epochs + 1):
-    model.train()
-    tr_sum = 0.0
-    for xb, yb in tr_loader:
-        xb, yb = xb.to(device), yb.to(device)
-        opt.zero_grad()
-        loss = loss_fn(model(xb), yb)
-        loss.backward()
-        opt.step()
-        tr_sum += loss.item() * xb.size(0)
-    tr_loss = tr_sum / len(tr_loader.dataset)
+
+def train_model(
+    model: nn.Module,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    device: torch.device,
+    epochs: int = 350,
+    patience: int = 28,
+    lr: float = 2.5e-3,
+    weight_decay: float = 1.5e-2,
+) -> tuple[nn.Module, dict[str, list[float]], float]:
+    """Train with BCEWithLogitsLoss, Adam (weight_decay), Frobenius logging, and early stopping."""
+    criterion = nn.BCEWithLogitsLoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+
+    best_loss = float("inf")
+    best_state = None
+    stale = 0
+    history = {"train_loss": [], "val_loss": [], "frob_norm": []}
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        train_loss_sum = 0.0
+        for xb, yb in train_loader:
+            xb, yb = xb.to(device), yb.to(device)
+            optimizer.zero_grad()
+            logits = model(xb)
+            loss = criterion(logits, yb)
+            loss.backward()
+            optimizer.step()
+            train_loss_sum += loss.item() * xb.size(0)
+
+        train_loss = train_loss_sum / len(train_loader.dataset)
+        model.eval()
+        with torch.no_grad():
+            vx, vy = next(iter(val_loader))
+            val_loss = criterion(model(vx.to(device)), vy.to(device)).item()
+
+        frob = compute_weight_frobenius_norm(model)
+        history["train_loss"].append(train_loss)
+        history["val_loss"].append(val_loss)
+        history["frob_norm"].append(frob)
+
+        if val_loss < best_loss - 1e-4:
+            best_loss = val_loss
+            best_state = copy.deepcopy(model.state_dict())
+            stale = 0
+        else:
+            stale += 1
+            if stale >= patience:
+                print(f"Early stopping triggered at epoch {epoch}")
+                break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    print(f"Best val loss: {best_loss:.4f}")
+    return model, history, best_loss
+
+
+def evaluate_and_infer(
+    model: nn.Module,
+    scaler: StandardScaler,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    history: dict[str, list[float]],
+    device: torch.device,
+    unseen_probe: list[float],
+    thresholds: tuple[float, ...] = (0.3, 0.5, 0.7),
+) -> None:
+    """Plot curves, compute validation ROC-AUC and threshold accuracies, plot CM, score unseen probe."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
+    ax1.plot(history["train_loss"], label="Train")
+    ax1.plot(history["val_loss"], label="Val")
+    ax1.set_title("BCE Loss vs Epoch")
+    ax1.legend()
+    ax2.plot(history["frob_norm"], color="darkorange", label="Frobenius Norm")
+    ax2.set_title("Weight Frobenius Norm")
+    ax2.legend()
+    plt.tight_layout()
+    plt.show()
 
     model.eval()
     with torch.no_grad():
-        vx, vy = next(iter(va_loader))
-        va_loss = loss_fn(model(vx.to(device)), vy.to(device)).item()
+        val_probs = torch.sigmoid(model(torch.from_numpy(X_val).to(device))).cpu().numpy().ravel()
 
-    frob = sum(torch.norm(p, p="fro").item() for n, p in model.named_parameters() if "weight" in n)
-    hist["tr"].append(tr_loss)
-    hist["va"].append(va_loss)
-    hist["frob"].append(frob)
+    print(f"ROC-AUC: {roc_auc_score(y_val, val_probs):.4f}")
+    for thresh in thresholds:
+        preds = (val_probs >= thresh).astype(int)
+        print(f"Threshold {thresh:.1f} -> Accuracy: {accuracy_score(y_val, preds):.2%}")
 
-    if va_loss < best_val - min_delta:
-        best_val = va_loss
-        best_sd = copy.deepcopy(model.state_dict())
-        wait = 0
-    else:
-        wait += 1
-        if wait >= patience:
-            print(f"stopped at epoch {ep}")
-            break
+    cm = confusion_matrix(y_val, (val_probs >= 0.5).astype(int))
+    plt.figure(figsize=(4.5, 3.8))
+    sns.heatmap(
+        cm,
+        annot=True,
+        fmt="d",
+        cmap="Blues",
+        xticklabels=["Normal (0)", "Alert (1)"],
+        yticklabels=["Normal (0)", "Alert (1)"],
+    )
+    plt.title("Confusion Matrix (Threshold = 0.5)")
+    plt.xlabel("Predicted")
+    plt.ylabel("Actual")
+    plt.tight_layout()
+    plt.show()
 
-if best_sd is not None:
-    model.load_state_dict(best_sd)
-print(f"best_val={best_val:.4f}")
+    unseen_arr = np.array([unseen_probe], dtype=np.float32)
+    unseen_scaled = scaler.transform(unseen_arr).astype(np.float32)
+    with torch.no_grad():
+        alert_prob = torch.sigmoid(model(torch.from_numpy(unseen_scaled).to(device))).item()
+    print(f"Unseen Probe Alert Probability: {alert_prob:.2%} -> {'ALERT' if alert_prob >= 0.5 else 'NORMAL'}")
 
-fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
-ax1.plot(hist["tr"], label="train")
-ax1.plot(hist["va"], label="val")
-ax1.set_title("BCE Loss")
-ax1.legend()
-ax2.plot(hist["frob"], color="darkorange", label="frob")
-ax2.set_title("Weight Frobenius Norm")
-ax2.legend()
-plt.tight_layout()
-plt.show()
 
-model.eval()
-with torch.no_grad():
-    probs = torch.sigmoid(model(torch.from_numpy(X_val).to(device))).cpu().numpy().ravel()
+def main() -> None:
+    device = set_seed(SEED)
+    X_train, X_val, y_train, y_val, scaler = load_and_split_data()
+    X_train_aug, y_train_aug = augment_train_data(X_train, y_train, copies=4, noise_std=0.11, seed=SEED)
+    train_loader, val_loader = build_dataloaders(X_train_aug, y_train_aug, X_val, y_val, batch_size=14)
 
-print(f"ROC-AUC: {roc_auc_score(y_val, probs):.4f}")
-for t in [0.3, 0.5, 0.7]:
-    print(f"thr={t:.1f} acc={accuracy_score(y_val, (probs >= t).astype(int)):.2%}")
+    model = BatteryRiskNet(in_features=len(FEATURE_COLS)).to(device)
+    model, history, _ = train_model(
+        model=model,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        device=device,
+        epochs=350,
+        patience=28,
+        lr=2.5e-3,
+        weight_decay=1.5e-2,
+    )
 
-cm = confusion_matrix(y_val, (probs >= 0.5).astype(int))
-sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", xticklabels=["0", "1"], yticklabels=["0", "1"])
-plt.title("Confusion Matrix (thr=0.5)")
-plt.xlabel("Pred")
-plt.ylabel("True")
-plt.tight_layout()
-plt.show()
+    unseen_probe = [4.24, 14.5, 38.0, 1.4, 88.0, 2.1]
+    evaluate_and_infer(
+        model=model,
+        scaler=scaler,
+        X_val=X_val,
+        y_val=y_val,
+        history=history,
+        device=device,
+        unseen_probe=unseen_probe,
+        thresholds=(0.3, 0.5, 0.7),
+    )
 
-probe = scaler.transform(np.array([[4.24, 14.5, 38.0, 1.4, 88.0, 2.1]], dtype=np.float32)).astype(np.float32)
-with torch.no_grad():
-    p_alert = torch.sigmoid(model(torch.from_numpy(probe).to(device))).item()
-print(f"probe p(alert)={p_alert:.2%} -> {int(p_alert >= 0.5)}")
+
+if __name__ == "__main__":
+    main()
