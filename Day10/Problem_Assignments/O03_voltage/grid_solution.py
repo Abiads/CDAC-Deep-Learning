@@ -240,6 +240,58 @@ def evaluate_and_infer(
     print(f"Unseen Probe Sag Probability: {sag_prob:.2%} -> {'SAG' if sag_prob >= 0.5 else 'NORMAL'}")
 
 
+def save_checkpoint(
+    model: nn.Module,
+    scaler: StandardScaler,
+    save_path: str | Path,
+    best_val_loss: float,
+) -> bool:
+    """Atomically save trained model weights and scaler stats with error handling."""
+    path = Path(save_path)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    payload = {
+        "model_state_dict": model.state_dict(),
+        "best_val_loss": float(best_val_loss),
+        "scaler_mean": scaler.mean_,
+        "scaler_scale": scaler.scale_,
+        "feature_cols": FEATURE_COLS,
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(payload, tmp_path)
+        tmp_path.replace(path)
+        print(f"[OK] Saved checkpoint -> {path}")
+        return True
+    except (OSError, PermissionError, RuntimeError) as exc:
+        print(f"[ERROR] Failed to save checkpoint '{path}': {exc}")
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        return False
+
+
+def load_checkpoint(
+    ckpt_path: str | Path,
+    in_features: int,
+    device: torch.device,
+) -> tuple[GridSagNet, dict] | tuple[None, None]:
+    """Load saved GridSagNet checkpoint safely and switch to eval()."""
+    path = Path(ckpt_path)
+    try:
+        if not path.is_file():
+            raise FileNotFoundError(f"Checkpoint file not found: {path}")
+        ckpt = torch.load(path, map_location=device, weights_only=False)
+        if not isinstance(ckpt, dict) or "model_state_dict" not in ckpt:
+            raise KeyError("Checkpoint is missing 'model_state_dict'.")
+        reloaded = GridSagNet(in_features=in_features).to(device)
+        reloaded.load_state_dict(ckpt["model_state_dict"])
+        reloaded.eval()
+        print(f"[OK] Reloaded checkpoint <- {path} (best_val_loss={ckpt.get('best_val_loss'):.4f})")
+        return reloaded, ckpt
+    except (FileNotFoundError, KeyError, RuntimeError, OSError, ValueError) as exc:
+        print(f"[ERROR] Failed to load checkpoint '{path}': {exc}")
+        return None, None
+
+
 def main() -> None:
     device = set_seed(SEED)
     X_train, X_val, y_train, y_val, scaler = load_and_split_data()
@@ -247,7 +299,7 @@ def main() -> None:
     train_loader, val_loader = build_dataloaders(X_train_aug, y_train_aug, X_val, y_val, batch_size=12)
 
     model = GridSagNet(in_features=len(FEATURE_COLS)).to(device)
-    model, history, _ = train_model(
+    model, history, best_loss = train_model(
         model=model,
         train_loader=train_loader,
         val_loader=val_loader,
@@ -269,6 +321,15 @@ def main() -> None:
         unseen_probe=unseen_probe,
         thresholds=(0.25, 0.5, 0.75),
     )
+
+    ckpt_path = Path(__file__).resolve().parent / "checkpoints" / "grid_sag_net.pt"
+    if save_checkpoint(model, scaler, ckpt_path, best_loss):
+        reloaded_model, _ = load_checkpoint(ckpt_path, in_features=len(FEATURE_COLS), device=device)
+        if reloaded_model is not None:
+            scaled_probe = scaler.transform(np.array([unseen_probe], dtype=np.float32)).astype(np.float32)
+            with torch.no_grad():
+                p = torch.sigmoid(reloaded_model(torch.from_numpy(scaled_probe).to(device))).item()
+            print(f"[Verified Reload] Unseen Probe Sag Probability: {p:.2%}")
 
 
 if __name__ == "__main__":
