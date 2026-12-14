@@ -23,20 +23,6 @@ FEATURE_COLS = [
 ]
 
 
-def resolve_csv_path(csv_path: str | Path = "cloud_sla_breaches.csv") -> Path:
-    """Resolve CSV path from current working directory, script folder, or Day10 O02_SLA."""
-    p = Path(csv_path)
-    if p.exists():
-        return p
-    local_p = Path(__file__).resolve().parent / p.name
-    if local_p.exists():
-        return local_p
-    day10_p = Path(__file__).resolve().parents[3] / "Day10" / "Problem_Assignments" / "O02_SLA" / p.name
-    if day10_p.exists():
-        return day10_p
-    return p
-
-
 def set_seed(seed: int = SEED) -> torch.device:
     """Set NumPy/PyTorch seeds and return execution device."""
     np.random.seed(seed)
@@ -47,7 +33,7 @@ def set_seed(seed: int = SEED) -> torch.device:
 
 
 def load_and_split_data(
-    csv_path: str | Path = "cloud_sla_breaches.csv",
+    csv_path: str | Path = Path(__file__).resolve().parent / "cloud_sla_breaches.csv",
     test_size: float = 0.24,
     seed: int = SEED,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, StandardScaler]:
@@ -55,7 +41,7 @@ def load_and_split_data(
     Load telemetry CSV, perform stratified 76/24 split, and fit StandardScaler
     strictly on X_train_raw before transforming both splits to float32.
     """
-    df = pd.read_csv(resolve_csv_path(csv_path))
+    df = pd.read_csv(csv_path)
     X = df[FEATURE_COLS].to_numpy(dtype=np.float32)
     y = df["sla_breached"].to_numpy(dtype=np.float32)
 
@@ -267,7 +253,7 @@ def evaluate_and_infer(
 
 def main() -> None:
     device = set_seed(SEED)
-    X_train, X_val, y_train, y_val, scaler = load_and_split_data("cloud_sla_breaches.csv")
+    X_train, X_val, y_train, y_val, scaler = load_and_split_data()
     X_train_aug, y_train_aug = augment_train_data(X_train, y_train, copies=3, noise_std=0.10, seed=SEED)
     train_loader, val_loader = build_dataloaders(X_train_aug, y_train_aug, X_val, y_val, batch_size=16)
 
